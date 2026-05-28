@@ -1,0 +1,18 @@
+# Model weights (re-downloadable) and generated artifacts (regenerable)
+checkpoints/
+outputs/
+*.ply
+*.obj
+
+# Large generated media (the curated blog/ assets are committed on purpose)
+/*.mp4
+/scripts/*.mp4
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Env / OS
+.env
+.DS_Store

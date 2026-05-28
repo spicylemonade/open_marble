@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>From one photo to an explorable, sharpened 3D world</title>
+<style>
+  :root { --ink:#111; --muted:#666; --line:#e6e6e6; --mono:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace; }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    background:#fff; color:var(--ink); margin:0;
+    font-family: Georgia, "Times New Roman", serif;
+    line-height:1.62; font-size:18px;
+  }
+  .wrap { max-width: 760px; margin:0 auto; padding:64px 22px 120px; }
+  h1 { font-size:30px; line-height:1.25; font-weight:600; margin:0 0 10px; letter-spacing:-0.01em; }
+  h2 { font-size:22px; font-weight:600; margin:52px 0 6px; padding-top:10px; border-top:1px solid var(--line); letter-spacing:-0.01em; }
+  h3 { font-size:18px; font-weight:600; margin:30px 0 4px; }
+  p, li { color:var(--ink); }
+  a { color:#111; text-decoration: underline; text-underline-offset:2px; }
+  .sub { color:var(--muted); font-size:15px; margin:0 0 6px; }
+  .meta { color:var(--muted); font-size:14px; font-family:var(--mono); margin:0 0 36px; }
+  figure { margin:26px 0; }
+  figure img, figure video { width:100%; height:auto; display:block; border:1px solid var(--line); }
+  figcaption { color:var(--muted); font-size:14px; margin-top:8px; font-family:var(--mono); }
+  .row { display:flex; gap:10px; flex-wrap:wrap; }
+  .row figure { flex:1 1 0; min-width:220px; margin:26px 0 0; }
+  table { border-collapse:collapse; width:100%; font-size:14.5px; margin:18px 0; font-family:var(--mono); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { font-weight:600; background:#fafafa; }
+  code, pre { font-family:var(--mono); font-size:13.5px; }
+  pre { background:#fafafa; border:1px solid var(--line); padding:12px 14px; overflow-x:auto; line-height:1.5; }
+  code { background:#f4f4f4; padding:1px 4px; }
+  .small { font-size:14px; color:var(--muted); }
+  hr { border:0; border-top:1px solid var(--line); margin:48px 0; }
+  ul { padding-left:22px; }
+  blockquote { margin:18px 0; padding:6px 16px; border-left:3px solid var(--line); color:#333; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <h1>From one photo to an explorable, sharpened 3D world</h1>
+  <p class="sub">A build log of turning a single photo into a 3D gaussian splat world, then fighting the smear and the holes with per-scene optimization, densification, generative distillation, and a depth-consistent hole-filling rule. Negative results included.</p>
+  <p class="meta">single H100 80GB · Lyra 2.0 + VIPE/DA3 + gsplat + FLUX.2 · input: one castle photo</p>
+
+  <h2>Motivation: reverse engineering Marble</h2>
+  <p>
+  I went into this wanting to reverse engineer World Labs' Marble model. At first I thought they had an image model and
+  stitched different perspectives together with some kind of text voxel representation of the world underneath, providing
+  starting points for the 3D model, but image models aren't that good yet. So I explored World Labs and I noticed that the
+  worlds follow a path. They aren't dome shaped like one would think. That means they must have used a sort of video model
+  to generate the gaussian splats. I started experimenting with a custom LTX 2 to gaussian splat pipeline but then discovered
+  Nvidia had a fine-tuned Wan 2 model for paths and trajectories. Following one path isn't enough since I run into the issue
+  of blank parts when I turn the camera around, so an orbital trajectory fixes this and keeps the world in a dome shape.
+  </p>
+
+  <h2>Abstract</h2>
+  <p>
+  I take a single photo of a castle and build a 3D scene you can fly through. Generation is NVIDIA Lyra 2.0 (image to
+  camera-controlled video to feed-forward 3D), and the scene is represented as 3D Gaussian Splatting. The raw feed-forward
+  splat is hazy and smeared. I diagnose it with a per-view coverage audit and then fix it in stages: per-scene 3DGS
+  optimization, adaptive densification, a Difix3D+ style render-fix-distill loop with FLUX.2, and finally
+  alpha-hole-targeted generative completion with a depth-consistent, multi-view-verified injection rule. I report what
+  worked and what didn't, including a fully null uncertainty-anchoring ablation.
+  </p>
+
+  <figure>
+    <img src="assets/fig_input.jpg" alt="input photograph" />
+    <figcaption>Figure 1: the only input. One photo of a castle with a moat and a footbridge.</figcaption>
+  </figure>
+
+  <h2>1. System overview</h2>
+  <p>The pipeline has two halves, generation and refinement. Everything after Lyra works on the splat and the posed frames Lyra produced.</p>
+<pre>
+ single image
+     │
+     ▼
+[ Lyra 2.0 ]  WAN-14B video diffusion, camera-controlled
+     │  → orbit video (241 frames, 832×480), per-frame camera poses
+     ▼
+[ VIPE + Depth-Anything-3 ]  feed-forward 3D Gaussian reconstruction
+     │  → reconstructed_scene.ply  (16.7M Gaussians, hazy/smeared)
+     ▼
+[ Coverage audit ]  per-view alpha-hole % + Laplacian sharpness  ──┐ (diagnoses)
+     ▼                                                              │
+[ Per-scene 3DGS optimization ]  L1 + D-SSIM vs frames             │
+     ▼                                                              │
+[ Densification (gsplat DefaultStrategy) ]  clone/split + prune    │
+     ▼                                                              │
+[ Generative refinement ]                                          │
+   ├─ Difix3D+ distillation (render → FLUX.2 fix → distill)        │
+   └─ Alpha-hole completion + depth-consistent injection  ◄────────┘
+     │
+     ▼
+ refined splat (.ply) + flythrough (.mp4) + mesh (.obj)
+</pre>
+
+  <h2>2. Stage A: generation with Lyra 2.0</h2>
+  <p>
+  Lyra 2.0 turns one image into a 3D world by first generating a long, camera-controlled walkthrough video with a WAN-14B
+  based diffusion model, then lifting it to an explicit 3D representation. I drive it with a custom circular orbit
+  trajectory: the camera centers sit on a horizontal circle and the yaw tracks the scene the whole way around. Generate
+  241 frames with the 4-step DMD distillation LoRA so it runs fast. In the end this gives an input video and a per-frame camera
+  path that the reconstruction half consumes. The orbit keeps the world dome shaped rather than Path-like, as world labs does.
+  </p>
+  <figure>
+    <video src="assets/vid_baseline.mp4" controls loop muted playsinline preload="metadata"></video>
+    <figcaption>Figure 2: feed-forward reconstruction flythrough (baseline). Recognizable, but hazy and smeared.</figcaption>
+  </figure>
+
+  <h2>3. Stage B: feed-forward 3D reconstruction</h2>
+  <p>
+  The generated video is lifted to a gaussian splat with VIPE for the camera poses and Depth-Anything-3 for depth and the
+  gaussian head (feed-forward). the network predicts about 16.7 million Gaussians in one pass and never checks
+  whether the splat actually matches its frames. Hedging the uncertainty, the network lays down many large, low-opacity Gaussians,
+  which stack along each line of sight and average into haze and smear. That is the problem I spend the rest of the pipeline
+  fixing.
+  </p>
+  <div class="row">
+    <figure><img src="assets/fig_baseline_front.png" alt="baseline front"/><figcaption>Baseline, front.</figcaption></figure>
+    <figure><img src="assets/fig_baseline_side.png" alt="baseline side"/><figcaption>Baseline, side. Note the haze and smear.</figcaption></figure>
+  </div>
+
+  <h2>4. The coverage audit</h2>
+  <p>
+  The audit renders the splat from its own camera path and computes, per view:
+  </p>
+  <ul>
+    <li>Coverage: the fraction of pixels whose accumulated opacity is below a threshold. Low opacity means a hole where the camera never got a good look (and the splat does not know it is a hole). I track opacity below 0.5 and below 0.1, the latter being true holes.</li>
+    <li>Sharpness: the variance left after a Laplacian (edge) filter. Low means blurry or smeared.</li>
+  </ul>
+  <p>It writes a metrics JSON plus heatmap videos where red marks the bad regions, and it ranks the worst views so later steps can target them instead of guessing.</p>
+  <figure>
+    <img src="assets/fig_alpha_heatmap.png" alt="alpha heatmap"/>
+    <figcaption>Figure 3: alpha-weak heatmap (red overlay). The red marks low-quality regions; they concentrate in the upper sky, which was barely observed near the end of the orbit loop.</figcaption>
+  </figure>
+
+  <h2>5. Stage C: per-scene 3DGS optimization</h2>
+  <p>
+  I run the standard 3DGS objective (Kerbl 2023): render the splat back, compare to the frames it was built from, and use the
+  error to nudge every Gaussian. with this, each Gaussian has to actually explain the pixels it covers, so the haze raises the
+  error and gets squeezed out. I also prune bloat, dropping Gaussians with very low opacity or very large scale, since those
+  are what smear the image.
+  </p>
+  <p>
+  This helped the most. Sharpness (same measure as before, audited at 240×416) went from 396 to 619 (+56%), the worst view
+  went from 7.7 to 494, and the count dropped from 16.7M to 3.34M Gaussians. About 11M of the originals had opacity under
+  0.05, which is just fog.
+  </p>
+  <div class="row">
+    <figure><img src="assets/fig_refine_front.png" alt="refined front"/><figcaption>Optimized, front. Crisp.</figcaption></figure>
+    <figure><img src="assets/fig_refine_side.png" alt="refined side"/><figcaption>Optimized, side. Sharper, but the pruning left some tears in the sky.</figcaption></figure>
+  </div>
+  <figure>
+    <video src="assets/vid_refine.mp4" controls loop muted playsinline preload="metadata"></video>
+    <figcaption>Figure 4: per-scene optimized splat (sharpest variant).</figcaption>
+  </figure>
+
+  <h2>6. Stage D: adaptive densification</h2>
+  <p>
+  Optimization sharpens what was seen but can't add missing detail, and heavy pruning leaves tears in the sky. So I add
+  detail where the splat is weak with 3DGS adaptive density control (gsplat's <code>DefaultStrategy</code>): clone and split
+  Gaussians in under-detailed regions, prune low-opacity ones, and skip the opacity reset so the haze does not return. I
+  also render the preview over a blue sky so unobserved sky isn't black.
+  </p>
+  <p>
+  True holes dropped about 60x to 0.008%, sharpness stayed well above baseline at 488, with
+  only 2.94M Gaussians, and the tears in the flagged side view are gone.
+  </p>
+  <figure>
+    <img src="assets/fig_densify_side.png" alt="densify side"/>
+    <figcaption>After densification, side. The tears are gone.</figcaption>
+  </figure>
+
+  <h2>7. Stage E: generative refinement (Difix3D+)</h2>
+  <p>
+  Optimization and densification can only recover what the orbit actually saw. For genuinely under-observed surfaces you need
+  a generative prior. My first attempts at naive generative help, concatenating ViewCrafter and FLUX frames into the input
+  video, made things worse. They don't share the splat's coordinate frame, so the reconstruction blended inconsistent
+  geometry into ghosting.
+  </p>
+  <p>
+  The recipe that works is Difix3D+ (NVIDIA, 2025): render the current splat at weak and interpolated novel poses,
+  diffusion-fix those renders (I use FLUX.2 image-to-image), then distill the fixed frames back as extra supervision views,
+  mixed at low probability against the real frames. The real frames anchor the geometry and the fixes are spread across many
+  optimization steps, so the optimizer reconciles them into one consistent scene instead of fighting itself.
+  </p>
+  <div class="row">
+    <figure><img src="assets/fig_flux_before.png" alt="flux before"/><figcaption>Rendered weak view (input to FLUX.2).</figcaption></figure>
+    <figure><img src="assets/fig_flux_after.png" alt="flux after"/><figcaption>FLUX.2 remove-artifacts output.</figcaption></figure>
+  </div>
+  <p>One Difix round improved sharpness from 488 to 537 (+10%) over the densify base while keeping holes near zero, and, unlike naive fusion, with no smear regression.</p>
+  <figure>
+    <video src="assets/vid_difix.mp4" controls loop muted playsinline preload="metadata"></video>
+    <figcaption>Figure 6: Difix3D+ distilled splat.</figcaption>
+  </figure>
+
+  <h2>8. A negative result: inverse-rendered uncertainty anchoring</h2>
+  <p>
+  Another thing I tried to add, which did not end up working, was an inverse-rendered per-Gaussian uncertainty field. A per-Gaussian confidence
+  scalar is learned by inverse-rendering the multi-view photometric residual, so a Gaussian is confident if the pixels it
+  splats into consistently match the frames. The hypothesis was to anchor confident Gaussians and let only uncertain ones be
+  reshaped by the prior, so a strong generative prior couldn't corrupt good geometry.
+  </p>
+  <figure>
+    <img src="assets/fig_uncertainty.png" alt="uncertainty field"/>
+    <figcaption>Figure 7: inverse-rendered uncertainty (red is low confidence). It cleanly separates confident surface Gaussians from smear and floaters.</figcaption>
+  </figure>
+  <p>
+  In a controlled ablation (same base, same FLUX fixes, same seed, only the anchoring toggled) the result was a clean null.
+  Uniform and confidence-anchored were identical to three decimals at both moderate and strong prior weights:
+  </p>
+  <table>
+    <tr><th>setting</th><th>sharpness</th><th>PSNR vs real frames (dB)</th></tr>
+    <tr><td>uniform, p=0.35</td><td>540.0</td><td>23.229</td></tr>
+    <tr><td>confidence, p=0.35</td><td>540.2</td><td>23.228</td></tr>
+    <tr><td>uniform, p=0.70</td><td>n/a</td><td>22.625</td></tr>
+    <tr><td>confidence, p=0.70</td><td>n/a</td><td>22.624</td></tr>
+  </table>
+  <p>
+  Why it failed, which is the useful part: the per-pixel photometric loss against the real frames is already a per-region
+  anchor. Even at 70% prior weight, the interleaved real-frame steps keep re-fitting confident geometry, so an explicit
+  per-Gaussian anchor is redundant. There is nothing for it to protect. The fix has to act where the photometric loss is
+  silent, which is empty space.
+  </p>
+
+  <h2>9. Hole filling</h2>
+
+  <h3>9.1. Stage F: hole-filling</h3>
+  <p>
+  I use the alpha channel of the splat to identify true holes α ≈ 0, that is, places where there is literally no geometry and
+  no photometric signal. I use FLUX.2 to hallucinate content in these holes, back-project the filled hole pixels into new
+  Gaussians using depth inpainted from valid neighboring pixels and color from the filled image, then optimize using a loss
+  masked to the holes, keeping observed geometry frozen.
+  </p>
+  <p>
+  This creates geometry only where none existed, and, by construction, the generative term will never affect observed pixels
+  in the original input images. The result is a reduction in true holes by ~51%, and a sharpness improvement of +2%.
+  Unfortunately, observed PSNR decreased by −0.26 dB: some of the injected Gaussians got placed at guessed depths that put them
+  in front of correct geometry in some views.
+  </p>
+  <figure>
+    <img src="assets/fig_holefill_naive.png" alt="naive holefill"/>
+    <figcaption>Figure 8: alpha-based hole-filling (naive injection).</figcaption>
+  </figure>
+
+  <h3>9.2. Depth-consistent, multi-view-verified injection</h3>
+  <p>
+  To fix this leakage problem, I project each candidate hole-Gaussian into multiple reference views. I reject any candidate
+  that lands in front of geometry that another view already renders correctly – those are the contaminating ones – and keep
+  only candidates that fall in genuinely empty or occluded space. The verifier rejected 52.5% of candidates. This preserved the
+  same hole reduction as the naive version, but reduced the observed-fidelity cost from −0.26 dB to −0.06 dB.
+  </p>
+  <table>
+    <tr><th>variant</th><th>true holes (α&lt;0.1)</th><th>sharpness</th><th>PSNR vs real frames (dB)</th></tr>
+    <tr><td>densify base</td><td>8.2e-5</td><td>488.1</td><td>23.391</td></tr>
+    <tr><td>naive hole-fill</td><td>4.0e-5</td><td>499.3</td><td>23.132 (−0.259)</td></tr>
+    <tr><td>depth-consistent</td><td>4.0e-5</td><td>489.9</td><td>23.329 (−0.062)</td></tr>
+  </table>
+  <figure>
+    <img src="assets/fig_holefill_dc.png" alt="dc holefill"/>
+    <figcaption>Figure 9: depth-consistent hole-filled side view.</figcaption>
+  </figure>
+  <figure>
+    <video src="assets/vid_holefill_dc.mp4" controls loop muted playsinline preload="metadata"></video>
+    <figcaption>Figure 10: final depth-consistent hole-filled flythrough.</figcaption>
+  </figure>
+
+  <h2>10. Results summary</h2>
+  <p>Comparison table: sharpness and hole density values are for comparison at 240×416. (To make sure the numbers are really apples-to-apples, new rounds of automatic computation were run for this table after the main write-up.)</p>
+  <table>
+    <tr><th>method</th><th>sharpness</th><th>true holes</th><th>#Gaussians</th><th>note</th></tr>
+    <tr><td>feed-forward baseline</td><td>396</td><td>~0*</td><td>16.7M</td><td>hazy/smeared (*haze, not holes)</td></tr>
+    <tr><td>3DGS optimization (v1)</td><td>619</td><td>0.5%</td><td>3.34M</td><td>sharpest; some tears</td></tr>
+    <tr><td>+ densification</td><td>488</td><td>0.008%</td><td>2.94M</td><td>cleanest base</td></tr>
+    <tr><td>+ Difix3D+ distill</td><td>537</td><td>0.006%</td><td>1.53M</td><td>generative, consistent</td></tr>
+    <tr><td>+ depth-consistent hole-fill</td><td>490</td><td>0.004%</td><td>2.96M</td><td>holes down, fidelity preserved</td></tr>
+  </table>
+
+  <h2>11. A second world: a beach city from one photo</h2>
+  <p>Same pipeline, new input. Feed-forward splat vs the fully optimized splat (audited at 240×416, same orbit):</p>
+  <table>
+    <tr><th>metric</th><th>feed-forward</th><th>optimized (full pipeline)</th></tr>
+    <tr><td>#Gaussians</td><td>16.73M</td><td>1.46M (11.4&times; fewer)</td></tr>
+    <tr><td>sharpness (Laplacian var)</td><td>135.8</td><td>252.4 (+86%)</td></tr>
+    <tr><td>true holes (&alpha;&lt;0.1)</td><td>~0</td><td>~0</td></tr>
+  </table>
+  <figure>
+    <img src="assets/beach_input.jpg" alt="beach input photograph" />
+    <figcaption>Figure 11: the second input. One aerial photo of a city beachfront.</figcaption>
+  </figure>
+  <div class="row">
+    <figure><img src="assets/fig_beach_baseline_front.png" alt="beach baseline front"/><figcaption>Feed-forward baseline. Hazy, smeared buildings and water.</figcaption></figure>
+    <figure><img src="assets/fig_beach_final_front.png" alt="beach refined front"/><figcaption>After the full pipeline. Crisper skyline, palms, and sand.</figcaption></figure>
+  </div>
+  <div class="row">
+    <figure><video src="assets/beach_baseline.mp4" controls loop muted playsinline preload="metadata"></video><figcaption>Figure 12: feed-forward flythrough.</figcaption></figure>
+    <figure><video src="assets/beach_final.mp4" controls loop muted playsinline preload="metadata"></video><figcaption>Figure 13: final flythrough.</figcaption></figure>
+  </div>
+
+  <h2>12. Reproducibility</h2>
+  <p>Self-contained scripts, each runnable. Envs: <code>lyra2</code> for the 3D side, <code>flux2_cleanup</code> for FLUX.2.</p>
+  <table>
+    <tr><th>script</th><th>role</th></tr>
+    <tr><td>run_castle_world_pipeline.sh</td><td>Lyra orbit generation, VIPE/DA3 reconstruction, mesh</td></tr>
+    <tr><td>audit_gs_coverage.py</td><td>per-view alpha-hole + sharpness audit, heatmaps</td></tr>
+    <tr><td>refine_gs_3dgs.py</td><td>per-scene 3DGS optimization (L1+D-SSIM, anti-bloat prune)</td></tr>
+    <tr><td>refine_gs_densify.py</td><td>adds gsplat DefaultStrategy densification, sky preview</td></tr>
+    <tr><td>difix_render_targets.py</td><td>Difix stage 1, render weak/novel poses</td></tr>
+    <tr><td>flux2_batch_cleanup.py</td><td>Difix stage 2, FLUX.2 fix</td></tr>
+    <tr><td>gs_uncertainty.py</td><td>inverse-rendered per-Gaussian uncertainty field</td></tr>
+    <tr><td>difix_uncertainty_distill.py</td><td>distillation, uniform vs confidence-anchored ablation</td></tr>
+    <tr><td>holefill_render_targets.py</td><td>render RGB+alpha+depth at worst-hole views</td></tr>
+    <tr><td>holefill_distill.py / _dc.py</td><td>hole-fill, naive vs depth-consistent injection</td></tr>
+    <tr><td>export_gaussian_to_mesh.py</td><td>Gaussian PLY to point cloud + Poisson mesh</td></tr>
+  </table>
+
+  <h2>13. Limitations and next steps</h2>
+  <ul>
+    <li>Hole-fill depth is inpainted from neighbors. Using a monocular depth estimate (DA3) for hole pixels should push the −0.06 dB cost toward zero.</li>
+    <li>Single-image generation means truly unseen surfaces are hallucinated, so they are plausible, not faithful.</li>
+    <li>FLUX.2 fixes are per-view independent. Multi-view-consistent joint fixing is the natural next step.</li>
+    <li>Sharpness is measured by Laplacian variance and PSNR against the generated frames. There are no ground-truth novel views for this scene.</li>
+  </ul>
+
+  <hr/>
+  <p class="small">Build log, single H100. Methods referenced: 3D Gaussian Splatting (Kerbl 2023); Mip-Splatting (Yu 2024); Difix3D+ (NVIDIA 2025); NVIDIA Lyra 2.0; Depth-Anything-3; FLUX.2 (Black Forest Labs). This page is a reproducible engineering write-up, not a peer-reviewed result.</p>
+
+</div>
+</body>
+</html>
