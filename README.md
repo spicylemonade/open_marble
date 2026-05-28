@@ -6,7 +6,8 @@ a Difix3D+ style render/fix/distill loop (FLUX.2), and a depth-consistent,
 multi-view-verified hole-filling rule.
 
 The full write-up, with figures, videos, and ablations (including a null
-result), is in [`blog/index.html`](blog/index.html).
+result), is published at **https://spicylemonade.github.io/open_marble/**
+(source in [`docs/`](docs/)).
 
 ## Pipeline
 
@@ -25,7 +26,7 @@ single image
 ## Layout
 
 - `scripts/` - all of the refinement, audit, generative, and export code.
-- `blog/` - the static write-up (open `blog/index.html`).
+- `docs/` - the static write-up, served via GitHub Pages.
 
 > The Python scripts import `lyra_2._src...`, so they must run from inside a
 > checkout of NVIDIA's [Lyra](https://github.com/nv-tlabs/lyra) repo. Copy or
